@@ -2,9 +2,11 @@ name: Source health fallback
 
 # Dead-man's-switch for source-health.yml (issue #15).
 #
-# source-health.yml runs on a self-hosted runner on an Icelandic residential IP
-# (labels: self-hosted, iceland). When that box is offline or busy the job does
-# not fail, it sits queued, and nothing surfaces. This workflow runs on a
+# source-health.yml runs on Guðmundur's guest PC, a self-hosted Linux host on
+# an Icelandic residential IP (labels: self-hosted, guest-pc; until 2026-11-29
+# it was the Fedora box, labels: self-hosted, iceland). When that PC is offline
+# or busy the job does not fail, it sits queued, and nothing surfaces. This
+# workflow runs on a
 # GitHub-hosted runner ~4h after the main cron and answers one question: did the
 # main workflow run today?
 #

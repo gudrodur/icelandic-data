@@ -4,11 +4,17 @@ name: Source health
 # depends on. Deliberately NOT a fetch run: no full datasets, no PDF
 # extraction, no geodata rebuilds.
 #
-# Both jobs run on the self-hosted mac-mini (labels: self-hosted, iceland).
+# The job runs on Guðmundur's guest PC (labels: self-hosted, guest-pc), the
+# one self-hosted Linux host on an Icelandic residential IP, taken from the
+# shared queued-job pool the guest-pc runner loop serves.
 # GitHub-hosted runners sit in Azure datacenters with no Iceland region, which
 # breaks geo-fenced sources (bifreidatolur.samgongustofa.is times out from
 # datacenter IPs) and trips Power BI/Tableau bot detection. From an Icelandic
 # residential IP everything observes honestly.
+#
+# Until 2026-11-29 this ran on the Fedora box (labels: self-hosted, iceland),
+# which no longer runs any CI job. The Macs cannot take it: they are in a US
+# hosting facility, so they observe the sources from the wrong country.
 
 on:
   schedule:
@@ -28,10 +34,12 @@ permissions:
 jobs:
   lightweight:
     name: Lightweight probes
-    # Self-hosted on the mac-mini (solberg.club, Iceland): geo-fenced sources
-    # like bifreidatolur.samgongustofa.is answer Icelandic IPs but time out
-    # from GitHub's datacenter ranges. Labels: self-hosted, iceland.
-    runs-on: [self-hosted, iceland]
+    # Guðmundur's guest PC, Iceland: geo-fenced sources like
+    # bifreidatolur.samgongustofa.is answer Icelandic IPs but time out from
+    # GitHub's datacenter ranges. Labels: self-hosted, guest-pc (the routing
+    # label requires the gpu toolchain probe, which the PC passes). The
+    # fallback workflow covers a night the PC never picked the job.
+    runs-on: [self-hosted, guest-pc]
     timeout-minutes: 10
     # Job-level so the ping step can test it in `if:` — the secrets context is
     # not available there, but the env context is. Unset secret -> empty string

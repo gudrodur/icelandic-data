@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
   "label": "data sources",
-  "message": "48/48 healthy",
-  "color": "brightgreen"
+  "message": "eea_sdi down 7d",
+  "color": "red"
 }

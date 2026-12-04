@@ -201,6 +201,21 @@ engine. `scripts/health_verdict.py` then judges:
 | `healthy` | clean across the window | no |
 | `unknown` | fewer than 2 observations | no |
 
+**Quarantine — a known outage upstream, with an end date.** A source that is
+down at the far end can be confirmed from a second network: the Fedora box and
+the guest PC are Icelandic, the Macs are US, so a host that fails from both is
+not our runner. Once that is shown, an entry in `health/quarantine.json`
+(evidence, tracking issue, `revisit`) stops the nightly red without pretending
+the source is healthy:
+
+- The probe still runs and the history still gets its row, so a recovery is
+  observed and the verdict clears on its own.
+- The verdict still says `dead`, the step summary still lists it, and the README
+  badge still shows it down. Only the non-zero exit is withheld.
+- On its `revisit` date the quarantine lifts and the source gates again: that
+  day's run is the reminder. An entry whose source has recovered is reported
+  stale, so the list cannot outlive the outage it describes.
+
 Streaks count **consecutive observations, never calendar days**. GitHub documents
 that scheduled runs may be dropped entirely, so a gap in the history means *not
 observed*, not *down* — and uptime is `healthy/observed`, never `healthy/elapsed`.

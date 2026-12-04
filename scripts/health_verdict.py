@@ -34,7 +34,7 @@ import json
 import pathlib
 import sys
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 
 Verdict = Literal["dead", "broken", "flaky", "healthy", "unknown"]
@@ -46,6 +46,11 @@ DEAD_AFTER = 3
 BROKEN_AFTER = 2
 # Below this many observations we decline to judge rather than guess.
 MIN_OBSERVATIONS = 2
+
+# Sources known to be down upstream, each with a date to look again. The gate is
+# what a quarantine suppresses; the observation, the verdict and the public
+# badge are not. See AGENTS.md, "Flake vs dead".
+DEFAULT_QUARANTINE = pathlib.Path(__file__).resolve().parent.parent / "health" / "quarantine.json"
 
 # The README badge deliberately has a much higher bar than the pager. It is
 # read by strangers deciding whether to trust this repo, so it should report
@@ -76,10 +81,15 @@ class SourceVerdict:
     error_class: str
     kind: str
     down_days: float | None = None
+    # A quarantine is a policy over a verdict, not a verdict of its own: the
+    # source is still dead, it just no longer pages until `revisit`.
+    quarantined: bool = False
+    revisit: str | None = None
+    quarantine_reason: str = ""
 
     @property
     def gating(self) -> bool:
-        return self.verdict in _GATING
+        return self.verdict in _GATING and not self.quarantined
 
 
 def down_for_days(v: SourceVerdict, threshold: float = BADGE_DOWN_DAYS) -> bool:
@@ -93,8 +103,12 @@ def down_for_days(v: SourceVerdict, threshold: float = BADGE_DOWN_DAYS) -> bool:
     A source that has never once succeeded has no last_ok; it is excluded rather
     than treated as infinitely down, because that is far more likely to be a
     broken probe than a source that never existed.
+
+    Deliberately judged on the verdict, not on `gating`: a quarantined source is
+    still down, and the public badge reports settled facts, not the pager's
+    current policy.
     """
-    return bool(v.gating and v.down_days is not None and v.down_days >= threshold)
+    return bool(v.verdict in _GATING and v.down_days is not None and v.down_days >= threshold)
 
 
 def load(path: pathlib.Path, window_days: int) -> dict[str, list[dict]]:
@@ -184,6 +198,93 @@ def judge(source: str, rows: list[dict]) -> SourceVerdict:
     )
 
 
+@dataclass(frozen=True)
+class Quarantine:
+    """One source we have stopped paging on, and the date we look again."""
+
+    source: str
+    reason: str
+    revisit: str
+    issue: str = ""
+    since: str = ""
+
+
+_REQUIRED_QUARANTINE_FIELDS = ("source", "reason", "revisit")
+
+
+def load_quarantine(path: pathlib.Path) -> dict[str, Quarantine]:
+    """Read the quarantine list; a missing file is an empty list.
+
+    A malformed entry is an error, not a skip: silently dropping one would put a
+    known-dead source back on the pager while the file still claimed it was
+    handled. `revisit` is mandatory for the same reason — a quarantine with no
+    end date is a way to stop looking.
+    """
+    if not path.exists():
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    entries = payload.get("quarantined") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError(f"{path}: expected an object with a 'quarantined' list")
+    out: dict[str, Quarantine] = {}
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path}: quarantined[{i}] is not an object")
+        for key in _REQUIRED_QUARANTINE_FIELDS:
+            if not entry.get(key):
+                raise ValueError(f"{path}: quarantined[{i}] has no {key!r}")
+        try:
+            date.fromisoformat(entry["revisit"])
+        except ValueError as exc:
+            raise ValueError(
+                f"{path}: quarantined[{i}] revisit {entry['revisit']!r} is not a date"
+            ) from exc
+        out[entry["source"]] = Quarantine(
+            source=entry["source"],
+            reason=str(entry["reason"]),
+            revisit=entry["revisit"],
+            issue=str(entry.get("issue", "")),
+            since=str(entry.get("since", "")),
+        )
+    return out
+
+
+def apply_quarantine(
+    verdicts: list[SourceVerdict],
+    quarantine: dict[str, Quarantine],
+    today: date | None = None,
+) -> tuple[list[SourceVerdict], list[str]]:
+    """Mark the dead/broken sources that are quarantined, and return notes.
+
+    The quarantine expires at the START of its revisit date: that day's run
+    gates again, which is the reminder. A source that recovered is not
+    quarantined at all and its entry is reported stale, so the list cannot
+    outlive the outage it describes.
+    """
+    today = today or datetime.now(UTC).date()
+    notes: list[str] = []
+    for v in verdicts:
+        q = quarantine.get(v.source)
+        if q is None:
+            continue
+        if v.verdict not in _GATING:
+            notes.append(
+                f"{v.source}: quarantine entry is stale (verdict {v.verdict}); "
+                "remove it from health/quarantine.json"
+            )
+            continue
+        if today >= date.fromisoformat(q.revisit):
+            notes.append(
+                f"{v.source}: quarantine revisit {q.revisit} is due; it gates again "
+                "until the entry is renewed or removed"
+            )
+            continue
+        v.quarantined = True
+        v.revisit = q.revisit
+        v.quarantine_reason = q.reason
+    return verdicts, notes
+
+
 def badge(verdicts: list[SourceVerdict], threshold: float = BADGE_DOWN_DAYS) -> dict:
     """shields.io endpoint payload — https://shields.io/badges/endpoint-badge
 
@@ -225,7 +326,9 @@ def headline(verdicts: list[SourceVerdict]) -> str:
     for v in verdicts:
         c[v.verdict] = c.get(v.verdict, 0) + 1
     parts = [f"{c[k]} {k}" for k in ("dead", "broken", "flaky", "unknown", "healthy") if c.get(k)]
-    return "Source verdicts: " + (", ".join(parts) if parts else "no history yet")
+    text = "Source verdicts: " + (", ".join(parts) if parts else "no history yet")
+    q = sum(1 for v in verdicts if v.quarantined)
+    return text + (f" ({q} quarantined: reported, not gating)" if q else "")
 
 
 def render_text(verdicts: list[SourceVerdict]) -> str:
@@ -233,31 +336,42 @@ def render_text(verdicts: list[SourceVerdict]) -> str:
     for v in verdicts:
         up = "  —  " if v.uptime is None else f"{v.uptime:5.0%}"
         note = v.last_error or (f"streak {v.streak}" if v.streak else "")
-        lines.append(
-            f"{_LABEL[v.verdict]:<8} {v.source:<24} up={up} n={v.observations:<4} {note}"[:200]
-        )
+        if v.quarantined and v.revisit:
+            note = f"quarantined until {v.revisit}: {note}"
+        label = f"{_LABEL[v.verdict]}⏸" if v.quarantined else _LABEL[v.verdict]
+        lines.append(f"{label:<8} {v.source:<24} up={up} n={v.observations:<4} {note}"[:200])
     return "\n".join(lines)
 
 
-def render_markdown(verdicts: list[SourceVerdict], window_days: int) -> str:
+def render_markdown(
+    verdicts: list[SourceVerdict], window_days: int, notes: list[str] | None = None
+) -> str:
     icon = {"dead": "💀", "broken": "🔧", "flaky": "🌊", "healthy": "✅", "unknown": "❔"}
     lines = [
         f"## {headline(verdicts)}",
         "",
         f"_Verdicts over the last {window_days} days of observations. "
         f"dead = {DEAD_AFTER}+ consecutive failures; broken = {BROKEN_AFTER}+ consecutive "
-        f"structural failures (the skill needs updating); flaky = recovered on its own._",
+        f"structural failures (the skill needs updating); flaky = recovered on its own. "
+        f"A quarantined source is known to be down upstream: reported, but not gating until "
+        f"its revisit date._",
         "",
         "| | Source | Uptime | Obs | Streak | Detail |",
         "|---|---|---|---|---|---|",
     ]
     for v in verdicts:
         up = "—" if v.uptime is None else f"{v.uptime:.0%}"
-        detail = (v.last_error or "").replace("|", "\\|")[:120] or "—"
+        if v.quarantined:
+            detail = f"quarantined until {v.revisit} — {v.quarantine_reason}"
+        else:
+            detail = v.last_error
+        detail = (detail or "").replace("|", "\\|")[:160] or "—"
         lines.append(
             f"| {icon[v.verdict]} | `{v.source}` | {up} | {v.observations} | "
             f"{v.streak or '—'} | {detail} |"
         )
+    if notes:
+        lines += ["", *[f"- {note}" for note in notes]]
     return "\n".join(lines) + "\n"
 
 
@@ -278,7 +392,26 @@ def main(argv: list[str] | None = None) -> int:
         default=BADGE_DOWN_DAYS,
         help=f"days a source must be down before the badge goes red (default {BADGE_DOWN_DAYS})",
     )
+    ap.add_argument(
+        "--quarantine",
+        type=pathlib.Path,
+        help=f"sources known down upstream, with a revisit date (default {DEFAULT_QUARANTINE})",
+    )
+    ap.add_argument(
+        "--no-quarantine",
+        action="store_true",
+        help="judge on the raw verdicts, ignoring the quarantine list",
+    )
     args = ap.parse_args(argv)
+
+    if args.no_quarantine:
+        quarantine: dict[str, Quarantine] = {}
+    elif args.quarantine is not None:
+        if not args.quarantine.exists():
+            raise SystemExit(f"no quarantine list at {args.quarantine}")
+        quarantine = load_quarantine(args.quarantine)
+    else:
+        quarantine = load_quarantine(DEFAULT_QUARANTINE)
 
     by_source = load(args.history, args.window_days)
     if not by_source:
@@ -291,7 +424,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     verdicts = judge_all(by_source)
+    verdicts, notes = apply_quarantine(verdicts, quarantine)
     print(render_text(verdicts))
+    for note in notes:
+        print(note, file=sys.stderr)
 
     if args.json:
         args.json.write_text(
@@ -308,12 +444,19 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.markdown:
         with args.markdown.open("a", encoding="utf-8") as fh:
-            fh.write(render_markdown(verdicts, args.window_days))
+            fh.write(render_markdown(verdicts, args.window_days, notes))
     if args.badge:
         payload = badge(verdicts, args.badge_down_days)
         args.badge.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         print(f"badge: {payload['message']} ({payload['color']})", file=sys.stderr)
 
+    held = [v for v in verdicts if v.quarantined]
+    if held:
+        print(
+            "\nquarantined (reported, not gating): "
+            + ", ".join(f"{v.source} until {v.revisit}" for v in held),
+            file=sys.stderr,
+        )
     gating = [v for v in verdicts if v.gating]
     if gating:
         print(

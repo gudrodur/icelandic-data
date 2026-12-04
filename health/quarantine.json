@@ -1,0 +1,21 @@
+{
+  "$comment": "Sources known to be down upstream, with an end date. An entry here suppresses the VERDICT gate, never the probe, never the history row, and never the report: the source keeps its observations, the daily summary keeps its FAILED line, and the README badge keeps showing it down, because all of those are true. Only the non-zero exit that reds the run and pages a person is withheld, until `revisit`. On the revisit date the quarantine lifts and the source gates again, so the run that day is the reminder. An entry whose source has recovered is reported stale by the verdict and must be removed. Contract: AGENTS.md, 'Flake vs dead'.",
+  "quarantined": [
+    {
+      "source": "eea_sdi",
+      "reason": "sdi.eea.europa.eu is serving its own maintenance page, not a network failure: 503 on /srv/api/site with EEA's 'Temporary disruption to European Environment Agency online services' body, and 403 from the records search.",
+      "issue": "https://github.com/gudrodur/icelandic-data/issues/2",
+      "since": "2026-11-26",
+      "revisit": "2026-12-18",
+      "evidence": "2026-12-04: the same 503 and the same EEA disruption page from the guest PC (Iceland), the Fedora box (Iceland) and samtak-mac-m6 (US hosting). ConnectTimeout 11-26 to 12-01, HTTP 503 from 12-02 on."
+    },
+    {
+      "source": "reykjavik",
+      "reason": "gagnagatt.reykjavik.is (CKAN, A 4.245.246.79) accepts no TCP connection on 443 or on 80. velstat.reykjavik.is, the same city's PX-Web API, answers 200 from the same hosts, so this is one dead host, not a blocked network.",
+      "issue": "https://github.com/gudrodur/icelandic-data/issues/2",
+      "since": "2026-11-27",
+      "revisit": "2026-12-18",
+      "evidence": "2026-12-04: TCP connect timeout from the Fedora box, the guest PC, samtak-mac-m6, and four independent public nodes (HU, IR, PL, RO). Cloudflare's resolver returns the same A record. Last healthy observation 2026-11-27T06:37Z."
+    }
+  ]
+}

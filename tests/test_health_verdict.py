@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from scripts import health_verdict as hv
 
 NOW = datetime(2026, 7, 16, 6, 17, tzinfo=UTC)
@@ -202,13 +204,13 @@ def test_exit_code_gates_on_dead_and_broken_only(tmp_path, monkeypatch):
     monkeypatch.setattr(hv, "datetime", _FrozenDatetime)
 
     flaky = _history(tmp_path, [_row(days_ago=2), _infra(1), _row(days_ago=0)])
-    assert hv.main(["--history", str(flaky)]) == 0
+    assert hv.main(["--history", str(flaky), "--no-quarantine"]) == 0
 
     dead = _history(tmp_path, [_row(days_ago=5), _infra(2), _infra(1), _infra(0)])
-    assert hv.main(["--history", str(dead)]) == 1
+    assert hv.main(["--history", str(dead), "--no-quarantine"]) == 1
 
     broken = _history(tmp_path, [_row(days_ago=5), _structural(1), _structural(0)])
-    assert hv.main(["--history", str(broken)]) == 1
+    assert hv.main(["--history", str(broken), "--no-quarantine"]) == 1
 
 
 def test_no_history_is_not_a_failure(tmp_path):
@@ -220,7 +222,7 @@ def test_json_output_shape(tmp_path, monkeypatch):
     monkeypatch.setattr(hv, "datetime", _FrozenDatetime)
     p = _history(tmp_path, [_row(days_ago=5), _infra(2), _infra(1), _infra(0)])
     out = tmp_path / "verdicts.json"
-    hv.main(["--history", str(p), "--json", str(out)])
+    hv.main(["--history", str(p), "--no-quarantine", "--json", str(out)])
 
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert payload["window_days"] == 30
@@ -231,6 +233,7 @@ def test_json_output_shape(tmp_path, monkeypatch):
     assert set(v) == {
         "source", "verdict", "streak", "observations", "uptime",
         "last_ok", "last_error", "error_class", "kind", "down_days",
+        "quarantined", "revisit", "quarantine_reason",
     }
 
 
@@ -352,3 +355,100 @@ def test_markdown_is_appended_with_gating_sources_first(tmp_path, monkeypatch):
     assert body.startswith("existing\n")
     # broken sorts above healthy
     assert body.index("`hagstofan`") < body.index("`vedur`")
+
+
+# --------------------------------------------------------------------------
+# Quarantine — a known upstream outage, reported, not gating, until a date
+# --------------------------------------------------------------------------
+
+
+def _quarantine(tmp_path, entries):
+    p = tmp_path / "quarantine.json"
+    p.write_text(json.dumps({"quarantined": entries}), encoding="utf-8")
+    return p
+
+
+def _entry(source="hagstofan", revisit="2026-07-20", reason="upstream maintenance page"):
+    return {"source": source, "reason": reason, "revisit": revisit, "issue": "#2"}
+
+
+def test_quarantine_reports_a_dead_source_without_gating(tmp_path, monkeypatch):
+    """The point: the truth is still reported, only the red exit is withheld."""
+    monkeypatch.setattr(hv, "datetime", _FrozenDatetime)
+    p = _history(tmp_path, [_row(days_ago=5), _infra(2), _infra(1), _infra(0)])
+    q = _quarantine(tmp_path, [_entry(revisit="2026-07-20")])
+    out = tmp_path / "verdicts.json"
+    md = tmp_path / "summary.md"
+
+    code = hv.main(
+        ["--history", str(p), "--quarantine", str(q), "--json", str(out), "--markdown", str(md)]
+    )
+
+    assert code == 0, "a quarantined source must not fail the run"
+    v = json.loads(out.read_text(encoding="utf-8"))["verdicts"][0]
+    assert v["verdict"] == "dead", "the verdict is the truth and does not change"
+    assert v["quarantined"] is True
+    assert v["revisit"] == "2026-07-20"
+    assert v["quarantine_reason"] == "upstream maintenance page"
+    assert v["streak"] == 3
+    body = md.read_text(encoding="utf-8")
+    assert "quarantined until 2026-07-20" in body
+    assert "1 quarantined" in body
+
+
+def test_quarantine_lifts_on_its_revisit_date(tmp_path, monkeypatch):
+    """The revisit date is the reminder: that day's run gates again."""
+    monkeypatch.setattr(hv, "datetime", _FrozenDatetime)  # 2026-07-16
+    p = _history(tmp_path, [_row(days_ago=5), _infra(2), _infra(1), _infra(0)])
+    q = _quarantine(tmp_path, [_entry(revisit="2026-07-16")])
+    md = tmp_path / "summary.md"
+
+    assert hv.main(["--history", str(p), "--quarantine", str(q), "--markdown", str(md)]) == 1
+    assert "revisit 2026-07-16 is due" in md.read_text(encoding="utf-8")
+
+
+def test_a_quarantined_source_keeps_the_public_badge_red(monkeypatch):
+    """The gate is policy; the badge is a settled fact. They must disagree."""
+    monkeypatch.setattr(hv, "datetime", _FrozenDatetime)
+    rows = [_row(days_ago=9)] + [_infra(d) for d in range(8, -1, -1)]
+    v = hv.judge("sedlabanki", rows)
+    assert v.verdict == "dead" and hv.down_for_days(v)
+
+    [v], notes = hv.apply_quarantine(
+        [v], {"sedlabanki": hv.Quarantine("sedlabanki", "maintenance page", "2026-07-20")}
+    )
+
+    assert notes == []
+    assert v.quarantined and not v.gating
+    assert hv.badge([v])["color"] == "red"
+
+
+def test_a_recovered_source_is_never_quarantined_and_its_entry_is_stale(tmp_path, monkeypatch):
+    """A quarantine must not outlive the outage it describes."""
+    monkeypatch.setattr(hv, "datetime", _FrozenDatetime)
+    p = _history(tmp_path, [_row(days_ago=i) for i in range(4)])
+    q = _quarantine(tmp_path, [_entry(revisit="2026-07-20")])
+    md = tmp_path / "summary.md"
+
+    assert hv.main(["--history", str(p), "--quarantine", str(q), "--markdown", str(md)]) == 0
+    assert "quarantine entry is stale" in md.read_text(encoding="utf-8")
+
+
+def test_no_quarantine_flag_judges_the_raw_verdict(tmp_path, monkeypatch):
+    """A one-off run can ask what would gate without the policy."""
+    monkeypatch.setattr(hv, "datetime", _FrozenDatetime)
+    p = _history(tmp_path, [_row(days_ago=5), _infra(2), _infra(1), _infra(0)])
+    q = _quarantine(tmp_path, [_entry(revisit="2026-07-20")])
+
+    assert hv.main(["--history", str(p), "--quarantine", str(q), "--no-quarantine"]) == 1
+
+
+def test_missing_quarantine_file_is_not_an_error(tmp_path):
+    assert hv.load_quarantine(tmp_path / "absent.json") == {}
+
+
+def test_malformed_quarantine_entry_fails_loudly(tmp_path):
+    """Silently skipping an entry would put a known-dead source back on the pager."""
+    q = _quarantine(tmp_path, [{"source": "hagstofan", "reason": "no end date"}])
+    with pytest.raises(ValueError, match="revisit"):
+        hv.load_quarantine(q)

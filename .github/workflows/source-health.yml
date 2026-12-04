@@ -194,6 +194,7 @@ jobs:
           uv run python scripts/health_verdict.py \
             --history .history/history.jsonl \
             --window-days 30 \
+            --quarantine health/quarantine.json \
             --json health-verdicts.json \
             --markdown "$GITHUB_STEP_SUMMARY"
 

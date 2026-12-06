@@ -7,7 +7,7 @@
       "issue": "https://github.com/gudrodur/icelandic-data/issues/2",
       "since": "2026-11-26",
       "revisit": "2026-12-18",
-      "evidence": "2026-12-04: the same 503 and the same EEA disruption page from the guest PC (Iceland), the Fedora box (Iceland) and samtak-mac-m6 (US hosting). ConnectTimeout 11-26 to 12-01, HTTP 503 from 12-02 on."
+      "evidence": "2026-12-04: the same 503 and the same EEA disruption page from the guest PC (Iceland), the Fedora box (Iceland) and a US-hosted machine. ConnectTimeout 11-26 to 12-01, HTTP 503 from 12-02 on."
     },
     {
       "source": "reykjavik",
@@ -15,7 +15,7 @@
       "issue": "https://github.com/gudrodur/icelandic-data/issues/2",
       "since": "2026-11-27",
       "revisit": "2026-12-18",
-      "evidence": "2026-12-04: TCP connect timeout from the Fedora box, the guest PC, samtak-mac-m6, and four independent public nodes (HU, IR, PL, RO). Cloudflare's resolver returns the same A record. Last healthy observation 2026-11-27T06:37Z."
+      "evidence": "2026-12-04: TCP connect timeout from the Fedora box, the guest PC, a US-hosted machine, and four independent public nodes (HU, IR, PL, RO). Cloudflare's resolver returns the same A record. Last healthy observation 2026-11-27T06:37Z."
     }
   ]
 }

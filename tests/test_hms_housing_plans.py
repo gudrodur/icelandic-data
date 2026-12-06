@@ -55,13 +55,13 @@ def _build_workbook(path):
     ws = wb.create_sheet("5.2")
     ws.append(["Biðlistar eftir leiguíbúðum utan markaðsleigu skv. húsnæðisáætlunum"])
     ws.append(["Búsetuform", 2022, 2023, 2024, 2025])
-    for cat, w22, w23, w24, w25 in [
+    for cat, y2022, y2023, y2024, y2025 in [
         ("Leiguíbúðir fyrir tekju- og eignalága", 1923, 3265, 3821, 3871),
         ("Búseturéttaríbúðir", 42, 183, 110, 32),
         ("Félagslegar íbúðir ", 1369, 1756, 1704, 1570),
         ("Samtals", 5215, 6881, 7259, 6864),
     ]:
-        ws.append([cat, w22, w23, w24, w25])
+        ws.append([cat, y2022, y2023, y2024, y2025])
 
     wb.save(path)
     return path

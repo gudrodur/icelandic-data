@@ -6,16 +6,16 @@
       "reason": "sdi.eea.europa.eu is serving its own maintenance page, not a network failure: 503 on /srv/api/site with EEA's 'Temporary disruption to European Environment Agency online services' body, and 403 from the records search.",
       "issue": "https://github.com/gudrodur/icelandic-data/issues/2",
       "since": "2026-11-26",
-      "revisit": "2026-12-18",
-      "evidence": "2026-12-04: the same 503 and the same EEA disruption page from the guest PC (Iceland), the Fedora box (Iceland) and a US-hosted machine. ConnectTimeout 11-26 to 12-01, HTTP 503 from 12-02 on."
+      "revisit": "2027-01-09",
+      "evidence": "2026-12-19: still the EEA disruption page, HTTP 503 on /srv/api/site and on the ISO XML formatter, 403 from the records search. Seen from a network in Iceland at 13:35Z and by a public header-check service at 13:36Z, and from a GitHub-hosted runner in the daily Source health runs at 12:30Z and 13:32Z. Earlier: 2026-12-04 the same 503 from two networks in Iceland and one US host. ConnectTimeout 11-26 to 12-01, HTTP 503 from 12-02 on."
     },
     {
       "source": "reykjavik",
       "reason": "gagnagatt.reykjavik.is (CKAN, A 4.245.246.79) accepts no TCP connection on 443 or on 80. velstat.reykjavik.is, the same city's PX-Web API, answers 200 from the same hosts, so this is one dead host, not a blocked network.",
       "issue": "https://github.com/gudrodur/icelandic-data/issues/2",
       "since": "2026-11-27",
-      "revisit": "2026-12-18",
-      "evidence": "2026-12-04: TCP connect timeout from the Fedora box, the guest PC, a US-hosted machine, and four independent public nodes (HU, IR, PL, RO). Cloudflare's resolver returns the same A record. Last healthy observation 2026-11-27T06:37Z."
+      "revisit": "2027-01-09",
+      "evidence": "2026-12-19: gagnagatt.reykjavik.is still accepts no TCP connection (curl connect timeout after 15s from a network in Iceland at 13:35Z; ConnectTimeout in the GitHub-hosted runner at 12:30Z and 13:32Z; the public header-check service timed out at 13:36Z). velstat.reykjavik.is answers 302 to /PxWeb/ from the same places, so it is still one dead host. The A record is unchanged (4.245.246.79). Earlier: 2026-12-04 the same timeout from two networks in Iceland, one US host and four public nodes in HU, IR, PL, RO. Last healthy observation 2026-11-27T06:37Z."
     }
   ]
 }

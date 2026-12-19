@@ -17,12 +17,29 @@ import json
 import re
 import sys
 import xml.etree.ElementTree as ET
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import httpx
 
 BORGUN_URL = "https://www.borgun.is/currency/Default.aspx?function=all"
 FRANKFURTER_URL = "https://api.frankfurter.dev/v1"
+
+
+def parse_rate_date(stamp: str) -> date:
+    """Parse Borgun's <RateDate> stamp.
+
+    The separator tells the formats apart, so no stamp is read two ways:
+    "12/19/2026" is MM/DD/YYYY (current), "19.12.2026" is D.M.YYYY (earlier).
+    Anything else raises ValueError.
+    """
+    text = stamp.strip()
+    for sep, fmt in (("/", "%m/%d/%Y"), (".", "%d.%m.%Y")):
+        if sep in text:
+            try:
+                return datetime.strptime(text, fmt).date()
+            except ValueError:
+                break
+    raise ValueError(f"unrecognised Borgun RateDate {stamp!r}; expected MM/DD/YYYY or D.M.YYYY")
 
 
 def fetch_current_rates(codes: list[str] | None = None) -> dict[str, dict]:

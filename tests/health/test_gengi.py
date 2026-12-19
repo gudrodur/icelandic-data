@@ -20,7 +20,7 @@ from xml.etree import ElementTree
 
 import pytest
 
-from scripts.gengi import BORGUN_URL, FRANKFURTER_URL
+from scripts.gengi import BORGUN_URL, FRANKFURTER_URL, parse_rate_date
 from tests.health.conftest import assert_fresh
 
 # Wide sanity bands for ISK per 1 unit. Present to catch a units change or an
@@ -75,8 +75,8 @@ def test_borgun_rates_are_current(borgun):
     stamp = borgun.findtext(".//Rate/RateDate")
     assert stamp, "no RateDate on the first <Rate>"
 
-    # dd.m.yyyy — not zero-padded upstream.
-    observed = datetime.strptime(stamp.strip(), "%d.%m.%Y")
+    # MM/DD/YYYY today (D.M.YYYY before); parse_rate_date raises on anything else.
+    observed = datetime.combine(parse_rate_date(stamp), datetime.min.time())
     # 5 days absorbs a long weekend plus an Icelandic public holiday.
     assert_fresh(observed, timedelta(days=5), label="borgun card rates")
 

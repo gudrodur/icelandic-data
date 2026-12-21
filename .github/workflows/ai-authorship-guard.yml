@@ -1,0 +1,53 @@
+# Server-side authorship guard for a repo with no hook or CI of its own.
+#
+# Copy this file to .github/workflows/ai-authorship-guard.yml (the name the
+# convention audit looks for) and authorship-check.sh
+# to .github/scripts/authorship-check.sh. A local hook binds only the sessions
+# that run it; this check binds every PR. It extends a plain AI-identity
+# check with an owner allowlist, because a fabricated identity such as
+# `Gudro <gudro@example.com>` is not an AI name and passes an AI-name-only check.
+#
+# The commit checks live in .github/scripts/authorship-check.sh, so the same
+# script runs here and locally. No path filter: a docs-only PR is checked too.
+name: ai-authorship
+
+on:
+  pull_request:
+    # `edited`: a marker can be added to the PR body after it is opened.
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+# A newer push to the same PR supersedes the run in flight.
+concurrency:
+  group: ai-authorship-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The whole PR range has to be walkable, not just the tip.
+          fetch-depth: 0
+
+      - name: Commit authors, committers and messages
+        # The PR state gates the skip for an unreachable range: only a
+        # non-open PR may skip it; an open PR with a shallow checkout fails.
+        env:
+          # Via env, never interpolated into the script (see the body step).
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_STATE: ${{ github.event.pull_request.state }}
+        run: bash .github/scripts/authorship-check.sh "$BASE_SHA" "$HEAD_SHA" "$PR_STATE"
+
+      - name: Pull request body
+        env:
+          # Via env, never interpolated into the script: a PR body is
+          # untrusted input, and `${{ }}` inside run: is a shell injection.
+          BODY: ${{ github.event.pull_request.body }}
+        # The same patterns as the commit checks, from the same script: a PR that
+        # describes the policy quotes these strings mid-sentence and must still pass.
+        run: bash .github/scripts/authorship-check.sh --text "The pull request body" <<<"${BODY:-}"

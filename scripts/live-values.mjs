@@ -7,7 +7,7 @@
 // engine/live-values.mjs
 import { execFileSync as execFileSync2 } from "node:child_process";
 import { existsSync as existsSync2, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join as join2, relative as relative2 } from "node:path";
+import { dirname, isAbsolute, join as join2, relative as relative2, resolve as resolve2 } from "node:path";
 
 // engine/lib/cli-entry.mjs
 import fs from "node:fs";
@@ -47,6 +47,384 @@ import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 // engine/lib/shell-command.mjs
+var WORD_END = /[\s;&|()<>]/;
+var isCommandContext = (t) => t === "top" || t === "sub" || t === "paren";
+var ANSI_C_ESCAPES = { a: "\x07", b: "\b", e: "\x1B", E: "\x1B", f: "\f", n: `
+`, r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?" };
+var readAnsiC = (line, from) => {
+  let text = "";
+  let i = from;
+  while (i < line.length) {
+    const c = line[i];
+    if (c === "'")
+      return { text, end: i + 1 };
+    if (c !== "\\") {
+      text += c;
+      i++;
+      continue;
+    }
+    const e = line[i + 1];
+    if (e === undefined)
+      return null;
+    if (e in ANSI_C_ESCAPES) {
+      text += ANSI_C_ESCAPES[e];
+      i += 2;
+    } else if (e === "x") {
+      const hex = /^[0-9A-Fa-f]{1,2}/.exec(line.slice(i + 2, i + 4));
+      if (!hex)
+        return null;
+      text += String.fromCharCode(parseInt(hex[0], 16));
+      i += 2 + hex[0].length;
+    } else if (/[0-7]/.test(e)) {
+      const oct = /^[0-7]{1,3}/.exec(line.slice(i + 1, i + 4));
+      text += String.fromCharCode(parseInt(oct[0], 8) & 255);
+      i += 1 + oct[0].length;
+    } else if (e === "u" || e === "U") {
+      const width = e === "u" ? 4 : 8;
+      const hex = line.slice(i + 2, i + 2 + width);
+      if (hex.length !== width || !/^[0-9A-Fa-f]+$/.test(hex))
+        return null;
+      text += String.fromCodePoint(parseInt(hex, 16));
+      i += 2 + width;
+    } else if (e === "c" && i + 2 < line.length) {
+      text += String.fromCharCode(line.charCodeAt(i + 2) & 31);
+      i += 3;
+    } else {
+      text += `\\${e}`;
+      i += 2;
+    }
+  }
+  return null;
+};
+var readDelimiter = (line, i) => {
+  let tag = "";
+  let quoted = false;
+  while (i < line.length) {
+    const c = line[i];
+    if (c === "'") {
+      const close = line.indexOf("'", i + 1);
+      if (close < 0)
+        return null;
+      tag += line.slice(i + 1, close);
+      quoted = true;
+      i = close + 1;
+    } else if (c === '"') {
+      let j = i + 1;
+      while (j < line.length && line[j] !== '"') {
+        if (line[j] === "`" || line[j] === "$" && (line[j + 1] === "(" || line[j + 1] === "{"))
+          return null;
+        if (line[j] === "\\" && /["\\$`]/.test(line[j + 1] ?? ""))
+          j++;
+        tag += line[j];
+        j++;
+      }
+      if (j >= line.length)
+        return null;
+      quoted = true;
+      i = j + 1;
+    } else if (c === "$" && line[i + 1] === "'") {
+      const ansi = readAnsiC(line, i + 2);
+      if (!ansi)
+        return null;
+      tag += ansi.text;
+      quoted = true;
+      i = ansi.end;
+    } else if (c === "$" && line[i + 1] === '"') {
+      i++;
+    } else if (c === "\\") {
+      if (i + 1 >= line.length)
+        return null;
+      tag += line[i + 1];
+      quoted = true;
+      i += 2;
+    } else if (c === "`" || c === "$" && (line[i + 1] === "(" || line[i + 1] === "{")) {
+      return null;
+    } else if (WORD_END.test(c)) {
+      break;
+    } else {
+      tag += c;
+      i++;
+    }
+  }
+  return tag === "" && !quoted ? null : { tag, quoted, end: i };
+};
+var keywordAt = (line, j, word, wordStart) => wordStart && line.startsWith(word, j) && (j + word.length === line.length || /[\s;&|()]/.test(line[j + word.length]));
+var arith = (close) => ({ t: "arith", open: close === "]" ? "[" : "(", close, depth: 0 });
+var SUBSCRIPT = /[A-Za-z_]\w*\[/y;
+var expansion = (line, j, stack, inDq) => {
+  const c = line[j];
+  if (c === "$" && line[j + 1] === "[") {
+    stack.push(arith("]"));
+    return j + 2;
+  }
+  if (c === "$" && line[j + 1] === "(") {
+    if (line[j + 2] === "(") {
+      stack.push(arith(")"));
+      return j + 3;
+    }
+    stack.push({ t: "sub", cases: 0 });
+    return j + 2;
+  }
+  if (c === "$" && line[j + 1] === "{") {
+    stack.push({ t: "param", inDq });
+    return j + 2;
+  }
+  if (c === "`") {
+    stack.push({ t: "bq" });
+    return j + 1;
+  }
+  return j + 1;
+};
+var scanLine = (line, stack, found, firstStartsWord) => {
+  const n = line.length;
+  const wordStart = (j2) => j2 === 0 ? firstStartsWord : WORD_END.test(line[j2 - 1]);
+  let continued = false;
+  let j = 0;
+  while (j < n) {
+    const ctx = stack[stack.length - 1];
+    const c = line[j];
+    if (ctx.t === "sq") {
+      if (c === "'")
+        stack.pop();
+      j++;
+    } else if (ctx.t === "bq") {
+      if (c === "\\")
+        j += 2;
+      else {
+        if (c === "`")
+          stack.pop();
+        j++;
+      }
+    } else if (ctx.t === "ansi") {
+      if (c === "\\")
+        j += 2;
+      else {
+        if (c === "'")
+          stack.pop();
+        j++;
+      }
+    } else if (ctx.t === "arith") {
+      if (c === ctx.open) {
+        ctx.depth++;
+        j++;
+      } else if (c === ctx.close) {
+        if (ctx.depth > 0) {
+          ctx.depth--;
+          j++;
+        } else {
+          stack.pop();
+          j += c === ")" && line[j + 1] === ")" ? 2 : 1;
+        }
+      } else if (c === "'") {
+        stack.push({ t: "sq" });
+        j++;
+      } else if (c === '"') {
+        stack.push({ t: "dq" });
+        j++;
+      } else if (c === "\\")
+        j += 2;
+      else
+        j = expansion(line, j, stack, false);
+    } else if (ctx.t === "dq") {
+      if (c === "\\")
+        j += 2;
+      else if (c === '"') {
+        stack.pop();
+        j++;
+      } else
+        j = expansion(line, j, stack, true);
+    } else if (ctx.t === "param") {
+      if (c === "\\")
+        j += 2;
+      else if (c === "}") {
+        stack.pop();
+        j++;
+      } else if (c === '"') {
+        stack.push({ t: "dq" });
+        j++;
+      } else if (c === "'" && !ctx.inDq) {
+        stack.push({ t: "sq" });
+        j++;
+      } else
+        j = expansion(line, j, stack, ctx.inDq);
+    } else if (c === "\\") {
+      if (j + 1 >= n)
+        continued = true;
+      j += 2;
+    } else if (c === "$" && line[j + 1] === "'") {
+      stack.push({ t: "ansi" });
+      j += 2;
+    } else if (c === "'") {
+      stack.push({ t: "sq" });
+      j++;
+    } else if (c === '"') {
+      stack.push({ t: "dq" });
+      j++;
+    } else if (c === "#" && wordStart(j)) {
+      j = n;
+    } else if (wordStart(j) && (SUBSCRIPT.lastIndex = j, SUBSCRIPT.test(line))) {
+      stack.push(arith("]"));
+      j = SUBSCRIPT.lastIndex;
+    } else if (c === "(" && line[j + 1] === "(") {
+      stack.push(arith(")"));
+      j += 2;
+    } else if (c === "(") {
+      stack.push({ t: "paren", cases: 0 });
+      j++;
+    } else if (c === ")") {
+      if (ctx.cases === 0 && (ctx.t === "sub" || ctx.t === "paren"))
+        stack.pop();
+      j++;
+    } else if ((c === "<" || c === ">") && line[j + 1] === "(") {
+      stack.push({ t: "sub", cases: 0, proc: true });
+      j += 2;
+    } else if (c === "<" && line[j + 1] === "<") {
+      if (line[j + 2] === "<") {
+        j += 3;
+        continue;
+      }
+      let k = j + 2;
+      let strip = false;
+      if (line[k] === "-") {
+        strip = true;
+        k++;
+      }
+      while (line[k] === " " || line[k] === "\t")
+        k++;
+      const d = readDelimiter(line, k);
+      if (d) {
+        const subs = stack.filter((ctx2) => ctx2.t === "sub");
+        found.push({ head: line, tag: d.tag, quoted: d.quoted, strip, subs });
+        j = d.end;
+      } else
+        j += 2;
+    } else if (keywordAt(line, j, "case", wordStart(j))) {
+      ctx.cases++;
+      j += 4;
+    } else if (keywordAt(line, j, "esac", wordStart(j))) {
+      ctx.cases = Math.max(0, ctx.cases - 1);
+      j += 4;
+    } else
+      j = expansion(line, j, stack, false);
+  }
+  return {
+    ends: !continued && isCommandContext(stack[stack.length - 1].t),
+    nextStartsWord: !continued || n < 2 || WORD_END.test(line[n - 2])
+  };
+};
+var tailCloses = (text, from, closers, enclosing) => {
+  let balance = closers;
+  let closed = false;
+  let quote = "";
+  for (let k = from;k < text.length; k++) {
+    const c = text[k];
+    if (quote === '"') {
+      if (c === "\\")
+        k++;
+      else if (c === '"')
+        quote = "";
+      continue;
+    }
+    if (quote) {
+      if (quote === "ansi" && c === "\\")
+        k++;
+      else if (c === "'")
+        quote = "";
+      continue;
+    }
+    if (c === "\\") {
+      k++;
+      continue;
+    }
+    if (c === "'") {
+      quote = "'";
+      continue;
+    }
+    if (c === "$" && text[k + 1] === "'") {
+      quote = "ansi";
+      k++;
+      continue;
+    }
+    if (c === '"') {
+      quote = '"';
+      continue;
+    }
+    if (c === "#" && (k === from || /[\s;&|()<>]/.test(text[k - 1])))
+      break;
+    if (c === "(") {
+      balance++;
+      continue;
+    }
+    if (c !== ")")
+      continue;
+    balance--;
+    if (balance === 0)
+      closed = true;
+    if (balance < 0) {
+      return enclosing !== "top";
+    }
+  }
+  return closed;
+};
+var endsBody = (line, h) => {
+  const tabs = h.strip ? /^\t*/.exec(line)[0].length : 0;
+  const text = line.slice(tabs);
+  if (text === h.tag)
+    return line.length;
+  if (!h.paren || !text.startsWith(h.tag))
+    return -1;
+  if (!tailCloses(text, h.tag.length, h.closers ?? 1, h.enclosing))
+    return -1;
+  return tabs + h.tag.length;
+};
+var scanCount = 0;
+var scanHeredocs = (lines) => {
+  scanCount += 1;
+  const out = [];
+  const stack = [{ t: "top", cases: 0 }];
+  const found = [];
+  let startsWord = true;
+  let i = 0;
+  const readLine = (text, firstStartsWord, isTail) => {
+    const { ends, nextStartsWord } = scanLine(text, stack, found, firstStartsWord);
+    if (found.length === 0 || !ends && !isTail)
+      return nextStartsWord;
+    const opened = found.splice(0, found.length);
+    let next = nextStartsWord;
+    for (let at = 0;at < opened.length; at++) {
+      const h = opened[at];
+      const subs = h.subs.filter((c) => stack.includes(c));
+      h.paren = at === opened.length - 1 && subs.length > 0;
+      h.closers = h.paren && !stack.some((c) => c.cases > 0) ? stack.filter((c) => c.t === "sub" || c.t === "paren").length : null;
+      h.enclosing = stack.filter((c) => c.t !== "sub" && c.t !== "paren").at(-1)?.t ?? "top";
+      const from = i;
+      let end = -1;
+      while (i < lines.length) {
+        end = endsBody(lines[i], h);
+        if (end >= 0)
+          break;
+        i++;
+      }
+      const tail = end >= 0 ? lines[i].slice(end) : "";
+      out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from, to: i, tail });
+      if (i < lines.length)
+        i++;
+      if (tail)
+        next = readLine(tail, true, true);
+      else
+        next = true;
+    }
+    return next;
+  };
+  while (i < lines.length) {
+    const text = lines[i];
+    i++;
+    startsWord = readLine(text, startsWord, false);
+  }
+  for (const h of found)
+    out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from: lines.length, to: lines.length, tail: "" });
+  return out;
+};
 var stripQuoted = (text) => String(text ?? "").replace(/(?<=[=\s([{;&|<>$`'"]|^)'(?:[^'\\]|\\.)*'|(?<=[=\s([{;&|<>$`'"]|^)"(?:[^"\\]|\\.)*"/gs, " ");
 var QUOTE_OPEN_PRECEDER = /[=\s([{;&|<>$`'"]/;
 var splitSegments = (command) => splitSegmentsDetailed(command).map((s) => s.text);
@@ -60,10 +438,10 @@ var splitSegmentsDetailed = (command) => {
     cur = "";
     sep = next;
   };
-  const findClose = (q, from) => {
+  const findClose = (q, from, ansi) => {
     for (let j = from;j < text.length; j++) {
       const c = text[j];
-      if (c === "\\") {
+      if (c === "\\" && (q === '"' || ansi)) {
         j++;
         continue;
       }
@@ -72,11 +450,52 @@ var splitSegmentsDetailed = (command) => {
     }
     return -1;
   };
+  const literal = [];
+  {
+    const lines = text.split(`
+`);
+    const starts = [];
+    for (let k = 0, at = 0;k < lines.length; at += lines[k].length + 1, k++)
+      starts.push(at);
+    for (const h of scanHeredocs(lines)) {
+      if (h.from >= lines.length)
+        continue;
+      const end = h.to < lines.length ? starts[h.to] + lines[h.to].length - h.tail.length : text.length;
+      literal.push([starts[h.from], end]);
+    }
+  }
+  const comments = commentSpans(text).sort((a, b) => a[0] - b[0]);
+  for (const [from, to] of comments)
+    literal.push([from, to - 1]);
+  literal.sort((a, b) => a[0] - b[0]);
+  let nextComment = 0;
+  const inComment = (at) => {
+    while (nextComment < comments.length && comments[nextComment][1] <= at)
+      nextComment++;
+    return nextComment < comments.length && comments[nextComment][0] <= at;
+  };
+  let nextLiteral = 0;
+  let literalEnd = -1;
   let i = 0;
+  let dollarOpens = false;
   while (i < text.length) {
     const c = text[i];
+    while (nextLiteral < literal.length && literal[nextLiteral][0] <= i) {
+      literalEnd = Math.max(literalEnd, literal[nextLiteral][1]);
+      nextLiteral++;
+    }
+    if (i > literalEnd && (c === '"' || c === "'") && i > 0 && !QUOTE_OPEN_PRECEDER.test(text[i - 1])) {
+      literalEnd = Math.max(literalEnd, findClose(c, i + 1, false));
+    }
+    const ansi = dollarOpens && i > literalEnd;
+    dollarOpens = false;
+    if ((c === "'" || c === '"' || c === "\\") && inComment(i)) {
+      cur += c;
+      i++;
+      continue;
+    }
     if ((c === "'" || c === '"') && (i === 0 || QUOTE_OPEN_PRECEDER.test(text[i - 1]))) {
-      const close = findClose(c, i + 1);
+      const close = findClose(c, i + 1, c === "'" && ansi);
       if (close < 0) {
         cur += c;
         i++;
@@ -89,6 +508,11 @@ var splitSegmentsDetailed = (command) => {
     if (c === "\\" && i + 1 < text.length) {
       cur += text.slice(i, i + 2);
       i += 2;
+      continue;
+    }
+    if (c === "|" && cur.endsWith(">") && !cur.endsWith("\\>")) {
+      cur += c;
+      i++;
       continue;
     }
     if ((c === "&" || c === "|") && text[i + 1] === c) {
@@ -107,33 +531,468 @@ var splitSegmentsDetailed = (command) => {
       i++;
       continue;
     }
+    dollarOpens = c === "$" && !ansi;
     cur += c;
     i++;
   }
   push("");
   return segs;
 };
-var shellWords = (segment) => {
-  const text = String(segment ?? "");
+var WORD_BREAK = ` 	
+;&|()<>`;
+var COMMAND_NEXT = new Set(["if", "then", "else", "elif", "do", "while", "until", "!", "{", "time", "coproc"]);
+var ASSIGNS = /^[A-Za-z_]\w*(?:\[|\+?=)/;
+var joinContinuations = (input) => {
+  const s = String(input ?? "");
+  return s.includes("\\\n") ? readShell(s) : s;
+};
+var commentSpans = (text) => {
+  const spans = [];
+  readShell(String(text ?? ""), spans);
+  return spans;
+};
+var readShell = (s, comments) => {
+  const n = s.length;
+  let out = "";
+  let i = 0;
+  let wordStart = true;
+  let word = "";
+  let last = "";
+  const context = (kind, glued, list = false) => ({ kind, glued, list, before: word && `${word}"`, depth: 0, cs: [], pending: [], first: kind === "cmd" && !list });
+  const stack = [context("cmd", false)];
+  const commandPos = (ctx) => ctx.first && (ctx.cs.length === 0 || ctx.cs.at(-1) === "body");
+  const caseState = (ctx, state) => {
+    ctx.cs[ctx.cs.length - 1] = state;
+  };
+  const skip = (from) => {
+    let j = from;
+    while (s[j] === "\\" && s[j + 1] === `
+`)
+      j += 2;
+    return j;
+  };
+  const enter = (kind, opener, next, glued = true, list = false) => {
+    stack.push(context(kind, glued, list));
+    out += opener;
+    i = next;
+    wordStart = true;
+    word = last = "";
+  };
+  const leave = () => {
+    const { glued, before, pending } = stack.pop();
+    stack.at(-1).pending.push(...pending);
+    wordStart = !glued;
+    word = glued ? before : "";
+    last = "";
+    if (!glued)
+      stack.at(-1).first = true;
+  };
+  const inWord = () => {
+    wordStart = false;
+    if (word)
+      word += '"';
+  };
+  const endWord = (ctx) => {
+    if (!wordStart) {
+      const state = ctx.cs.at(-1);
+      if (state === "subject")
+        caseState(ctx, "in");
+      else if (state === "in") {
+        if (word === "in")
+          caseState(ctx, "pats");
+      } else if (state === "pats") {
+        if (word === "esac")
+          ctx.cs.pop();
+        else
+          caseState(ctx, "pat");
+      } else if (state !== "pat") {
+        const reserved = commandPos(ctx);
+        if (reserved && word === "case")
+          ctx.cs.push("subject");
+        else if (reserved && word === "esac" && state === "body")
+          ctx.cs.pop();
+        ctx.first = reserved && (COMMAND_NEXT.has(word) || ASSIGNS.test(word));
+      }
+    }
+    word = "";
+  };
+  const backticks = () => {
+    out += "`";
+    i++;
+    let text = "";
+    const at = [];
+    let close = n;
+    while (i < n) {
+      if (s[i] === "\\") {
+        const next = s[i + 1];
+        if (next !== `
+`) {
+          out += s.slice(i, i + 2);
+          if (comments && next !== undefined && "$`\\".includes(next)) {
+            text += next;
+            at.push(i + 1);
+          } else if (comments) {
+            text += s.slice(i, i + 2);
+            at.push(i);
+            if (next !== undefined)
+              at.push(i + 1);
+          }
+        }
+        i += 2;
+      } else {
+        out += s[i++];
+        if (s[i - 1] === "`") {
+          close = i - 1;
+          break;
+        }
+        if (comments) {
+          text += s[i - 1];
+          at.push(i - 1);
+        }
+      }
+    }
+    if (comments) {
+      for (const [from, to] of commentSpans(text))
+        comments.push([at[from], to < text.length ? at[to] : close]);
+    }
+    inWord();
+  };
+  const quoted = (opener, from, ansi) => {
+    let j = from;
+    while (j < n && s[j] !== "'")
+      j += ansi && s[j] === "\\" ? 2 : 1;
+    const end = Math.min(j + 1, n);
+    out += opener + s.slice(from, end);
+    i = end;
+    inWord();
+  };
+  const heredoc = (after) => {
+    out += "<<";
+    let j = skip(after);
+    const strip = s[j] === "-";
+    if (strip) {
+      out += "-";
+      j = skip(j + 1);
+    }
+    while (s[j] === " " || s[j] === "\t") {
+      out += s[j];
+      j = skip(j + 1);
+    }
+    let tag = "";
+    let named = false;
+    let literal = false;
+    let quote = "";
+    while (j < n) {
+      const d = s[j];
+      if (d === "\\" && quote !== "'") {
+        const next = s[j + 1] ?? "";
+        if (next !== `
+`) {
+          out += d + next;
+          tag += !quote || '$`"\\'.includes(next) ? next : d + next;
+          named = literal = true;
+        }
+        j += 2;
+        continue;
+      }
+      if (quote ? d === `
+` : WORD_BREAK.includes(d))
+        break;
+      if (d === quote)
+        quote = "";
+      else if (!quote && (d === "'" || d === '"')) {
+        quote = d;
+        literal = true;
+      } else
+        tag += d;
+      named = true;
+      out += d;
+      j++;
+    }
+    if (named)
+      stack.at(-1).pending.push({ tag, literal, strip });
+    i = j;
+    wordStart = false;
+  };
+  const body = (doc) => {
+    while (i < n) {
+      let line = "";
+      while (i < n && s[i] !== `
+`) {
+        if (!doc.literal && s[i] === "\\") {
+          if (s[i + 1] !== `
+`)
+            line += s.slice(i, i + 2);
+          i += 2;
+        } else
+          line += s[i++];
+      }
+      out += line;
+      if (i < n) {
+        out += `
+`;
+        i++;
+      }
+      if ((doc.strip ? line.replace(/^\t+/, "") : line) === doc.tag)
+        break;
+    }
+  };
+  const dollar = (inDouble) => {
+    const j = skip(i + 1);
+    const next = s[j];
+    if (next === "(") {
+      const k = skip(j + 1);
+      if (s[k] === "(")
+        enter("arith", "$((", k + 1);
+      else
+        enter("cmd", "$(", j + 1);
+    } else if (next === "$") {
+      out += "$$";
+      i = j + 1;
+      inWord();
+    } else if (next === "{")
+      enter("brace", "${", j + 1);
+    else if (next === "[")
+      enter("bracket", "$[", j + 1);
+    else if (next === "'" && !inDouble)
+      quoted("$'", j + 1, true);
+    else {
+      out += "$";
+      i++;
+      inWord();
+    }
+  };
+  while (i < n) {
+    const ctx = stack.at(-1);
+    const c = s[i];
+    if (c === "\\") {
+      if (s[i + 1] !== `
+`) {
+        out += s.slice(i, i + 2);
+        inWord();
+        last = "";
+      }
+      i += 2;
+      continue;
+    }
+    if (c === "$") {
+      dollar(ctx.kind === "dq");
+      continue;
+    }
+    if (c === "`") {
+      backticks();
+      continue;
+    }
+    if (c === '"') {
+      if (ctx.kind === "dq")
+        leave();
+      else
+        stack.push(context("dq", true));
+      out += c;
+      i++;
+      wordStart = false;
+      continue;
+    }
+    if (ctx.kind === "dq") {
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === "'") {
+      quoted(c, i + 1, false);
+      continue;
+    }
+    if (ctx.kind === "cmd") {
+      const list = c === "(" && !wordStart && last !== "" && "=?*+@!".includes(last);
+      if (WORD_BREAK.includes(c) && !list)
+        endWord(ctx);
+      if (c === "<" || c === ">")
+        ctx.first = false;
+      if (c === ";" && ctx.cs.at(-1) === "body" && ";&".includes(s[skip(i + 1)] ?? "\x00"))
+        caseState(ctx, "pats");
+      if (c === `
+` && ctx.pending.length) {
+        out += c;
+        i++;
+        for (const doc of ctx.pending.splice(0))
+          body(doc);
+        wordStart = true;
+        ctx.first = !ctx.list;
+        continue;
+      }
+      if (c === "#" && wordStart) {
+        let end = s.indexOf(`
+`, i);
+        if (end < 0)
+          end = n;
+        comments?.push([i, end]);
+        out += s.slice(i, end);
+        i = end;
+        continue;
+      }
+      if (wordStart && commandPos(ctx) && /[A-Za-z_]/.test(c)) {
+        SUBSCRIPT.lastIndex = i;
+        if (SUBSCRIPT.test(s)) {
+          word = s.slice(i, SUBSCRIPT.lastIndex);
+          stack.push(context("bracket", true));
+          out += word;
+          i = SUBSCRIPT.lastIndex;
+          wordStart = false;
+          continue;
+        }
+      }
+      if (c === "<" || c === ">") {
+        const j = skip(i + 1);
+        if (s[j] === "(") {
+          enter("cmd", `${c}(`, j + 1);
+          continue;
+        }
+        if (c === "<" && s[j] === "<") {
+          const k = skip(j + 1);
+          if (s[k] === "<") {
+            out += "<<<";
+            i = k + 1;
+            wordStart = true;
+          } else
+            heredoc(j + 1);
+          continue;
+        }
+      }
+      if (c === "(" && !list && ctx.cs.at(-1) === "pats") {
+        caseState(ctx, "pat");
+        out += c;
+        i++;
+        wordStart = true;
+        continue;
+      }
+      if (c === "(") {
+        const j = skip(i + 1);
+        if (wordStart && s[j] === "(")
+          enter("arith", "((", j + 1, false);
+        else
+          enter("cmd", "(", i + 1, list, list);
+        continue;
+      }
+    }
+    out += c;
+    i++;
+    if (ctx.kind === "brace") {
+      wordStart = false;
+      if (c === "}")
+        leave();
+      continue;
+    }
+    if (ctx.kind === "bracket") {
+      if (c === "[")
+        ctx.depth++;
+      else if (c === "]") {
+        if (ctx.depth)
+          ctx.depth--;
+        else
+          leave();
+      }
+      continue;
+    }
+    if (ctx.kind === "arith") {
+      if (c === "(")
+        ctx.depth++;
+      else if (c === ")") {
+        if (ctx.depth)
+          ctx.depth--;
+        else {
+          const j = skip(i);
+          if (s[j] === ")") {
+            out += ")";
+            i = j + 1;
+            leave();
+            continue;
+          }
+          ctx.kind = "cmd";
+          ctx.first = false;
+          word = "";
+        }
+      }
+      wordStart = WORD_BREAK.includes(c);
+      continue;
+    }
+    if (c === ")") {
+      const state = ctx.cs.at(-1);
+      if (state === "pats" || state === "pat") {
+        caseState(ctx, "body");
+        ctx.first = true;
+        wordStart = true;
+        last = "";
+        continue;
+      }
+      if (state === undefined && stack.length > 1) {
+        leave();
+        continue;
+      }
+    }
+    const redirects = c === "&" && (last === "<" || last === ">");
+    last = c;
+    if (WORD_BREAK.includes(c)) {
+      wordStart = true;
+      if (`;&|)
+`.includes(c) && !redirects)
+        ctx.first = !ctx.list;
+    } else {
+      if (wordStart || word)
+        word += c;
+      wordStart = false;
+    }
+  }
+  return out;
+};
+var EXPANSION_START_QUOTED = /[A-Za-z0-9_{(\[@*#?$!-]/;
+var EXPANSION_START_BARE = /[A-Za-z0-9_{(\[@*#?$!'"-]/;
+var QUOTED_LIST = /^\$(?:@|\{@|\{!?[A-Za-z_]\w*\[@\]|\{![A-Za-z_]\w*@\})/;
+var shellWordsDetailed = (segment) => {
+  const text = joinContinuations(segment);
   const words = [];
   let cur = null;
+  let bareStart = false;
+  let expands = false;
+  let pattern = false;
+  let split = false;
+  let operatorAt = [];
+  let procSubAt = [];
+  let braces = 0;
+  let braceSep = false;
+  let bracket = false;
+  let lastBare = null;
+  let paramNext = false;
+  let lastName = false;
   let i = 0;
-  const add = (s) => {
+  const add = (s, bare) => {
+    if (cur === null)
+      bareStart = bare;
     cur = (cur ?? "") + s;
+    lastBare = bare ? s : null;
+    if (!bare)
+      paramNext = lastName = false;
+  };
+  const push = () => {
+    if (cur !== null)
+      words.push({ word: cur, bareStart, expands: expands || pattern, pattern, split, operatorAt, procSubAt });
+    cur = null;
+    expands = pattern = split = braceSep = bracket = paramNext = lastName = false;
+    operatorAt = [];
+    procSubAt = [];
+    braces = 0;
+    lastBare = null;
   };
   while (i < text.length) {
     const c = text[i];
     if (/\s/.test(c)) {
-      if (cur !== null)
-        words.push(cur);
-      cur = null;
+      push();
       i++;
       continue;
     }
     if (c === "'") {
       const close = text.indexOf("'", i + 1);
       const end = close < 0 ? text.length : close;
-      add(text.slice(i + 1, end));
+      add(text.slice(i + 1, end), false);
       i = end + 1;
       continue;
     }
@@ -146,25 +1005,76 @@ var shellWords = (segment) => {
           j += 2;
           continue;
         }
+        if (text[j] === "`" || text[j] === "$" && EXPANSION_START_QUOTED.test(text[j + 1] ?? ""))
+          expands = true;
+        if (text[j] === "$" && QUOTED_LIST.test(text.slice(j, j + 256)))
+          split = true;
         s += text[j];
         j++;
       }
-      add(s);
+      add(s, false);
       i = j + 1;
       continue;
     }
     if (c === "\\" && i + 1 < text.length) {
-      add(text[i + 1]);
+      add(text[i + 1], false);
       i += 2;
       continue;
     }
-    add(c);
+    if (c === "$" && text[i + 1] === "'" && !paramNext) {
+      expands = true;
+      add("$", true);
+      let j = i + 2;
+      let s = "";
+      while (j < text.length && text[j] !== "'") {
+        const n = text[j] === "\\" && j + 1 < text.length ? 2 : 1;
+        s += text.slice(j, j + n);
+        j += n;
+      }
+      add(s, false);
+      i = j + 1;
+      continue;
+    }
+    const param = paramNext;
+    paramNext = c === "$" && !param && EXPANSION_START_BARE.test(text[i + 1] ?? "");
+    if (c === "`" || paramNext)
+      expands = true;
+    if (c === "`" || paramNext && text[i + 1] !== '"')
+      split = true;
+    if (c === "~" && (cur === null || lastBare === "=" || lastBare === ":"))
+      expands = true;
+    if (!param && (c === "*" || c === "?"))
+      pattern = true;
+    if (c === "(" && !lastName && (lastBare === "@" || lastBare === "!" || lastBare === "+"))
+      pattern = true;
+    lastName = param;
+    const procSub = (c === "<" || c === ">") && text[i + 1] === "(";
+    if (procSub) {
+      expands = true;
+      procSubAt.push(cur === null ? 0 : cur.length);
+    }
+    if (!param && c === "[")
+      bracket = true;
+    if (c === "]" && bracket)
+      pattern = true;
+    if (lastBare !== "$" && c === "{")
+      braces++;
+    if (braces > 0 && (c === "," || c === "." && lastBare === "."))
+      braceSep = true;
+    if (c === "}" && braces > 0) {
+      if (braceSep)
+        pattern = true;
+      braces--;
+    }
+    if ((c === "<" || c === ">") && !procSub)
+      operatorAt.push(cur === null ? 0 : cur.length);
+    add(c, true);
     i++;
   }
-  if (cur !== null)
-    words.push(cur);
+  push();
   return words;
 };
+var shellWords = (segment) => shellWordsDetailed(segment).map((w) => w.word);
 var PREFIX_WORDS = new Set(["sudo", "command", "exec", "nohup", "time", "then", "do", "else", "if", "while", "until", "!", "{", "("]);
 var OPENERS_RE = /^(?:\$\(|[({`])+/;
 var ASSIGNMENT_RE = /^[A-Za-z_]\w*=/;
@@ -213,16 +1123,33 @@ var commandWord = (words) => {
   const { index } = commandStart(words);
   return index < 0 ? "" : words[index].replace(OPENERS_RE, "");
 };
+var maskedCommand = { text: "", lines: new Map, starts: [0] };
 
 // engine/lib/doc-scope.mjs
 var PROJECT_DOC_RE = /^(?:(?:CLAUDE|AGENTS|README)\.md|docs\/.+\.md|(?:\.claude\/)?skills\/[^/]+\/SKILL\.md)$/;
+var docsAtAnyDepth = (root) => {
+  const out = [];
+  const walk = (dir) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const abs = join(dir, e.name);
+      if (e.isDirectory())
+        walk(abs);
+      else if (e.isFile() && e.name.endsWith(".md"))
+        out.push(abs);
+    }
+  };
+  const docs = join(root, "docs");
+  if (existsSync(docs))
+    walk(docs);
+  return out;
+};
 var liveScope = (root) => {
   const base = collectFiles(root);
   let tracked;
   try {
     tracked = execFileSync("git", ["-C", root, "ls-files", "-z"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 * 1024 * 1024 }).split("\x00");
   } catch {
-    return base;
+    return [...new Set([...base, ...docsAtAnyDepth(root)])].sort();
   }
   const inBase = new Set(base.map((abs) => relative(root, abs)));
   const out = [];
@@ -247,6 +1174,13 @@ var collectFiles = (root) => {
     for (const e of readdirSync(docs, { withFileTypes: true })) {
       if (e.isFile() && e.name.endsWith(".md"))
         files.push(join(docs, e.name));
+    }
+  }
+  const seats = join(root, "seats");
+  if (existsSync(seats)) {
+    for (const e of readdirSync(seats, { withFileTypes: true })) {
+      if (e.isFile() && e.name.endsWith(".md"))
+        files.push(join(seats, e.name));
     }
   }
   const skills = join(root, "skills");
@@ -378,8 +1312,12 @@ var clip200 = (s) => (s ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
 var lastPipelineStages = (run) => {
   const segs = splitSegmentsDetailed(run).filter((s) => s.text.trim() !== "");
   let start = segs.length - 1;
-  while (start > 0 && segs[start].sep === "|")
+  while (start > 0) {
+    const stage = segs[start];
+    if (stage === undefined || stage.sep !== "|")
+      break;
     start--;
+  }
   return segs.slice(start).map((s) => s.text.trim());
 };
 var SIGPIPE_STATUS = 141;
@@ -409,12 +1347,14 @@ exit "\${__lv_ps[$((\${#__lv_ps[@]} - 1))]}"` : run;
   });
   if (!r.error && r.status === 0) {
     if (failOnStderr && r.stderr.trim())
-      return { ok: false, timedOut: false, output: clip200(`stderr: ${r.stderr}`) };
+      return { ok: false, timedOut: false, output: clip200(`stderr: ${r.stderr}`), raw: `${r.stdout ?? ""}
+${r.stderr ?? ""}` };
     if (deadStages) {
       const statuses = String(r.output?.[3] ?? "").trim().split(/\s+/).filter(Boolean).map(Number);
       const dead = statuses.length ? deadStage(run, statuses) : "";
       if (dead)
-        return { ok: false, timedOut: false, output: clip200(dead) };
+        return { ok: false, timedOut: false, output: clip200(dead), raw: `${r.stdout ?? ""}
+${r.stderr ?? ""}` };
     }
     return { ok: true, stdout: r.stdout };
   }
@@ -425,7 +1365,9 @@ ${r.stderr ?? ""}`;
   return {
     ok: false,
     timedOut,
-    output: timedOut ? `timed out after ${timeoutMs} ms ${out}`.trim() : out || "exit without output"
+    output: timedOut ? `timed out after ${timeoutMs} ms ${out}`.trim() : out || "exit without output",
+    raw: `${r.stdout ?? ""}
+${r.stderr ?? ""}`
   };
 };
 
@@ -433,7 +1375,28 @@ ${r.stderr ?? ""}`;
 var REGISTRY_FILE = "live-values.json";
 var STORE_ENV = "LIVE_VALUES_STORE";
 var rootOf = (metaUrl) => resolveRoot(metaUrl ?? import.meta.url);
-var storePath = (root) => process.env[STORE_ENV] || join2(root, "data", "live-snapshots.json");
+var storePath = (root) => {
+  const pinned = process.env[STORE_ENV];
+  if (pinned)
+    return pinned;
+  const own = join2(root, "data", "live-snapshots.json");
+  if (existsSync2(own))
+    return own;
+  try {
+    const out = execFileSync2("git", ["-C", root, "rev-parse", "--git-common-dir"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000
+    }).trim();
+    if (out) {
+      const common = isAbsolute(out) ? out : resolve2(root, out);
+      const shared = join2(dirname(common), "data", "live-snapshots.json");
+      if (shared !== own && existsSync2(shared))
+        return shared;
+    }
+  } catch {}
+  return own;
+};
 var SNAP_SPAN_RE = /^(.*) \(measured (\d{4}-\d{2}-\d{2})\)$/su;
 var dated = (value, iso) => `${value} (measured ${iso.slice(0, 10)})`;
 var DAY_MS = 86400000;

@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
 # Every commit in a range lists only the repo owner as its human author.
 #
-# Usage: authorship-check.sh <base-sha> <head-sha> [pr-state]   (checks base..head)
+# Usage: authorship-check.sh <base-sha> <head-sha> [pr-state] [head-ref]   (checks base..head)
 # pr-state (or env PR_STATE) is the PR's state: `open` or `closed`. Only a
 # non-open state may skip an unreachable range; unset counts as open.
 # OWNER_ONLY=0 (env) drops the owner allowlist for a public repo that welcomes
 # outside contributors: authors and committers may be anyone, but AI identities,
 # AI trailers and generated-with footers still fail.
+#
+# Two exemptions from the owner allowlist, each an exact identity match:
+# a live-values refresh commit made by the refresh workflow (authored by
+# github-actions[bot] at its noreply address) whose subject starts with the
+# refresh prefix, or any such bot commit when the PR head ref (head-ref
+# argument or env HEAD_REF) is the refresh branch; and a dependabot[bot]
+# commit at its noreply address, on any subject. Each exemption covers the
+# identity checks only: message-marker checks still run on an exempt commit,
+# and any other bot commit is judged as before.
 #
 # A local hook binds only the sessions that run it. A delegated agent can commit
 # under a human-looking identity and skip hooks, and only its own report then
@@ -99,6 +108,16 @@ HEAD="${2:?usage: authorship-check.sh <base-sha> <head-sha>}"
 PR_STATE="${3:-${PR_STATE:-open}}"
 OWNER='gudrodur@gmail.com'
 OWNER_ONLY="${OWNER_ONLY:-1}"
+# Live-values refresh exemption (see the header): the exact identity the
+# refresh workflow commits under, its subject prefix and its fixed branch.
+BOT_NAME='github-actions[bot]'
+BOT_MAIL='41898282+github-actions[bot]@users.noreply.github.com'
+REFRESH_SUBJECT_PREFIX='chore(live-values): refresh'
+REFRESH_BRANCH='chore/live-values-refresh'
+# Dependabot exemption (see the header): the exact identity Dependabot commits under.
+DEPENDABOT_NAME='dependabot[bot]'
+DEPENDABOT_MAIL='49699333+dependabot[bot]@users.noreply.github.com'
+HEAD_REF="${4:-${HEAD_REF:-}}"
 
 # A merged PR whose head branch was deleted leaves its head sha unreachable, so
 # re-running this on an edited, already-merged PR cannot walk the range. The
@@ -115,8 +134,23 @@ if ! git cat-file -e "$BASE^{commit}" 2>/dev/null || ! git cat-file -e "$HEAD^{c
 fi
 failed=0
 
-while IFS='|' read -r sha an ae cn ce; do
+while IFS='|' read -r sha an ae cn ce subject; do
   [ -n "$sha" ] || continue
+  # Refresh exemption: identity checks only, so a marker in the message of an
+  # exempt commit still fails in the message loop below.
+  if [ "$an" = "$BOT_NAME" ] && [ "$ae" = "$BOT_MAIL" ]; then
+    case "$subject" in
+      "$REFRESH_SUBJECT_PREFIX"*) continue ;;
+    esac
+    if [ "$HEAD_REF" = "$REFRESH_BRANCH" ]; then
+      continue
+    fi
+  fi
+  # Dependabot exemption: identity checks only, so a marker in the message of an
+  # exempt commit still fails in the message loop below.
+  if [ "$an" = "$DEPENDABOT_NAME" ] && [ "$ae" = "$DEPENDABOT_MAIL" ]; then
+    continue
+  fi
   if [ "$OWNER_ONLY" = 1 ]; then
     if [ "$ae" != "$OWNER" ]; then
       echo "::error::$sha is authored by $an <$ae>, not the owner"
@@ -136,7 +170,7 @@ while IFS='|' read -r sha an ae cn ce; do
       failed=1
     fi
   done
-done < <(git log --format='%H|%an|%ae|%cn|%ce' "$BASE..$HEAD")
+done < <(git log --format='%H|%an|%ae|%cn|%ce|%s' "$BASE..$HEAD")
 
 while read -r sha; do
   [ -n "$sha" ] || continue

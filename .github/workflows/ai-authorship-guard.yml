@@ -26,6 +26,7 @@ concurrency:
 
 jobs:
   guard:
+    name: ai-authorship
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -41,6 +42,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_STATE: ${{ github.event.pull_request.state }}
+          # The refresh-branch arm of the script's live-values exemption.
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: bash .github/scripts/authorship-check.sh "$BASE_SHA" "$HEAD_SHA" "$PR_STATE"
 
       - name: Pull request body

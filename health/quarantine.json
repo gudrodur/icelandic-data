@@ -16,6 +16,22 @@
       "since": "2026-11-27",
       "revisit": "2027-01-09",
       "evidence": "2026-12-19: gagnagatt.reykjavik.is still accepts no TCP connection (curl connect timeout after 15s from a network in Iceland at 13:35Z; ConnectTimeout in the GitHub-hosted runner at 12:30Z and 13:32Z; the public header-check service timed out at 13:36Z). velstat.reykjavik.is answers 302 to /PxWeb/ from the same places, so it is still one dead host. The A record is unchanged (4.245.246.79). Earlier: 2026-12-04 the same timeout from two networks in Iceland, one US host and four public nodes in HU, IR, PL, RO. Last healthy observation 2026-11-27T06:37Z."
+    },
+    {
+      "source": "sedlabanki",
+      "reason": "gagnabanki.is/api/download proxy answers Cloudflare 403 'Attention Required' to POSTs, so the SDMX-through-proxy probe cannot fetch the balance-sheet table. The config link is healthy (GET /api/config 200) and www.sedlabanki.is answers 301, so this is the proxy edge blocking automated clients, not a dead source host.",
+      "issue": "https://github.com/gudrodur/icelandic-data/issues/2",
+      "since": "2026-12-30",
+      "revisit": "2027-01-09",
+      "evidence": "2026-12-30: guest-PC Source health run 52695383213 verdict 06:34:35Z BROKEN sedlabanki up=92% n=36 AssertionError proxy->403. Reproduced from a network in Iceland (fedora) 08:02Z: POST /api/download 403 in 0.043s for the SDMX table, still 403 with browser UA plus Origin/Referer in 0.033s, body is the Cloudflare 'Attention Required!' page (4549 bytes). Controls from the same host: GET /api/config 200 in 0.21s, www.sedlabanki.is 301 AdvaniaADC in 0.046s."
+    },
+    {
+      "source": "sedlabanki_fx",
+      "reason": "Same gagnabanki download proxy block: the CBI balance-sheet workbook (FX reserves) cannot be fetched through POST /api/download (Cloudflare 403), while the plain xmltimeseries FX-market endpoint is unaffected. One blocked proxy edge, both sedlabanki sources.",
+      "issue": "https://github.com/gudrodur/icelandic-data/issues/2",
+      "since": "2026-12-30",
+      "revisit": "2027-01-09",
+      "evidence": "2026-12-30: guest-PC Source health run 52695383213 verdict 06:34:35Z BROKEN sedlabanki_fx up=94% n=36 AssertionError proxy->403. Reproduced from a network in Iceland (fedora) 08:02Z: POST /api/download 403 in 0.045s for the library item, still 403 with browser UA plus Origin/Referer in 0.029s, Cloudflare 'Attention Required!' body (4549 bytes). Controls from the same host: GET /api/config 200 in 0.21s, www.sedlabanki.is 301 AdvaniaADC in 0.046s."
     }
   ]
 }

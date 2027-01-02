@@ -26,7 +26,7 @@ import re
 
 import pytest
 
-from scripts.skatturinn import _HTTP_HEADERS
+from scripts.skatturinn import _HTTP_HEADERS, is_bare_search_form
 
 BASE = "https://www.skatturinn.is/fyrirtaekjaskra/leit/kennitala"
 
@@ -40,19 +40,35 @@ NAME = "Festi hf."
 OWNER_KENNITALA = "5012043070"
 
 
-@pytest.fixture(scope="module")
-def page(http):
-    r = http.get(f"{BASE}/{KENNITALA}", headers=_HTTP_HEADERS)
+def fetch_company_page(http, kennitala: str) -> str:
+    """GET the company page and return its HTML, or fail with a classified cause.
+
+    A bare search form (HTTP 200, no h1, no report rows) is the registry's
+    lookup not resolving — from 2026-12-31 it is served for every kennitala.
+    It fails as `UpstreamEmptyResponse`, which health_summary.classify() files
+    as infra (judged on history), not as a markup break to fix in this probe.
+    """
+    r = http.get(f"{BASE}/{kennitala}", headers=_HTTP_HEADERS)
     assert r.status_code == 200, f"{r.request.url} -> {r.status_code}"
     assert r.headers["content-type"].startswith("text/html"), r.headers["content-type"]
 
     html = r.text
+    assert not is_bare_search_form(html), (
+        f"UpstreamEmptyResponse: {r.request.url} -> 200 ({len(html)} bytes) but "
+        f"the registry served its empty search form (no <h1>, no report rows) "
+        f"for {kennitala}; the lookup backend is not resolving, not a markup change"
+    )
     # The sentinel get_company_info() treats as "no such company". Seeing it for
     # a live kennitala means the lookup route changed, not that Festi vanished.
     assert "engri niðurstöðu" not in html and "Engin fyrirtæki fundust" not in html, (
-        f"{r.request.url} -> 200 but reports no results for {KENNITALA}"
+        f"{r.request.url} -> 200 but reports no results for {kennitala}"
     )
     return html
+
+
+@pytest.fixture(scope="module")
+def page(http):
+    return fetch_company_page(http, KENNITALA)
 
 
 def test_company_name_is_in_the_h1(page):
@@ -93,11 +109,7 @@ def test_annual_report_rows_carry_itemid_and_typeid(page):
 
 @pytest.fixture(scope="module")
 def owner_page(http):
-    r = http.get(f"{BASE}/{OWNER_KENNITALA}", headers=_HTTP_HEADERS)
-    assert r.status_code == 200, f"{r.request.url} -> {r.status_code}"
-    html = r.text
-    assert "engri niðurstöðu" not in html and "Engin fyrirtæki fundust" not in html
-    return html
+    return fetch_company_page(http, OWNER_KENNITALA)
 
 
 def test_beneficial_owners_markup(owner_page):

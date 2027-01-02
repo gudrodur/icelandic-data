@@ -32,6 +32,14 @@
       "since": "2026-12-30",
       "revisit": "2027-01-09",
       "evidence": "2026-12-30: guest-PC Source health run 52695383213 verdict 06:34:35Z BROKEN sedlabanki_fx up=94% n=36 AssertionError proxy->403. Reproduced from a network in Iceland (fedora) 08:02Z: POST /api/download 403 in 0.045s for the library item, still 403 with browser UA plus Origin/Referer in 0.029s, Cloudflare 'Attention Required!' body (4549 bytes). Controls from the same host: GET /api/config 200 in 0.21s, www.sedlabanki.is 301 AdvaniaADC in 0.046s."
+    },
+    {
+      "source": "skatturinn",
+      "reason": "www.skatturinn.is/fyrirtaekjaskra answers HTTP 200 with the registry's own empty search form (no <h1>, no report rows, no 'no results' sentence) for every kennitala, including 0000000000 and a name search for Festi via ?kt=. The lookup backend is not resolving; the page markup did not change and the probe is not intermittent: three daily runs in a row, and 3 of 3 requests from Iceland.",
+      "issue": "https://github.com/gudrodur/icelandic-data/issues/23",
+      "since": "2026-12-31",
+      "revisit": "2027-01-09",
+      "evidence": "2027-01-02: GitHub-hosted Source health runs 52916563762 (12-31), 53101104608 (01-01) and 53260277779 (01-02) all failed 'no <h1> on the company page' in 0.3s; the run on 12-30 passed. Reproduced from a network in Iceland (fedora) 08:04Z: GET /fyrirtaekjaskra/leit/kennitala/5402062010 -> 200 text/html, 131871 bytes, byte-identical across three requests, title 'Leit í fyrirtækjaskrá', zero <h1>, zero data-itemid, input name=kt value=''. Same bare form for 5012043070, 540206-2010, 0000000000, ?kt=5402062010 and ?nafn=Festi. Server: Eplica CMS 3, TS01 (F5) cookie, no error header."
     }
   ]
 }

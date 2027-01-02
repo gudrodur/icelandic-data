@@ -33,6 +33,24 @@ _HTTP_HEADERS = {
 }
 _HTTP_TIMEOUT = httpx.Timeout(60.0)
 
+_SEARCH_FORM_ACTION = 'action="/fyrirtaekjaskra/leit"'
+
+
+def is_bare_search_form(html: str) -> bool:
+    """True when the lookup answered with the empty search form and nothing else.
+
+    Since 2026-12-31 every lookup (any kennitala, even 0000000000) returns HTTP
+    200 with the registry's own search form: no <h1>, no report rows and no
+    "no results" sentence. That is the upstream lookup not resolving, not a
+    company without a name, so callers must not read a company out of it.
+    """
+    return (
+        _SEARCH_FORM_ACTION in html
+        and 'name="kt"' in html
+        and not re.search(r"<h1[\s>]", html)
+        and "data-itemid" not in html
+    )
+
 
 @dataclass
 class Owner:
@@ -126,6 +144,13 @@ async def get_company_info(kennitala: str) -> Company | None:
             print(
                 "  Hit the terms page instead of the lookup (rate-limited) — "
                 "wait and retry"
+            )
+            return None
+
+        if is_bare_search_form(html):
+            print(
+                "  The registry answered with its empty search form instead of "
+                "the company page (upstream lookup down) — retry later"
             )
             return None
 

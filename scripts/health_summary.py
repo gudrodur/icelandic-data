@@ -45,8 +45,11 @@ _LABEL: dict[Status, str] = {
 _INFRA = re.compile(
     r"\b(ConnectTimeout|ConnectError|ReadTimeout|ReadError|WriteTimeout|PoolTimeout"
     r"|RemoteProtocolError|ConnectionError|TransportError|ProxyError"
-    r"|NameResolutionError|SSLError|ServerDisconnected)\b"
+    r"|NameResolutionError|SSLError|ServerDisconnected|UpstreamEmptyResponse)\b"
 )
+# UpstreamEmptyResponse is a probe's own name for "HTTP 200, but the upstream
+# served its bare search/landing page instead of the record": the service is
+# sick, the contract did not change, so it is judged on history like a 5xx.
 # An upstream 5xx is the service being sick, not the contract having changed.
 _STATUS_5XX = re.compile(r"->\s*5\d\d\b")
 # Leading exception name, e.g. "AssertionError: ...", "httpx.ConnectError: ...".
